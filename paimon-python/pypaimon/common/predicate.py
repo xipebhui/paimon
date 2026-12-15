@@ -36,7 +36,7 @@ from pypaimon.common.decimal_arrow_predicate import (
     decimal_arrow_expression,
 )
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.schema.data_types import ArrayType, AtomicType, PyarrowFieldParser
+from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser, RowType
 from pypaimon.table.row.internal_row import InternalRow
 
 
@@ -187,7 +187,12 @@ class Predicate:
 
     def new_literals(self, literals: List[Any]):
         if isinstance(self.literals, ArrayLiterals):
-            literals = ArrayLiterals(self.field, self.literals.column_type, literals)
+            literals = ArrayLiterals(
+                self.field,
+                self.literals.column_type,
+                literals,
+                child_field=self.literals.child_field,
+            )
         return Predicate(
             method=self.method,
             index=self.index,
@@ -900,13 +905,22 @@ def _array_element_key(value, float_format=None):
 class ArrayLiterals(list):
     """Typed literals and their lookup keys, prepared once by the builder."""
 
-    def __init__(self, field, column_type, literals):
+    def __init__(self, field, column_type, literals, child_field: Optional[DataField] = None):
         if not isinstance(column_type, ArrayType):
             raise ValueError("Expected an ARRAY field for {!r}, got {}".format(field, column_type))
-        element = column_type.element
+        self.child_field = child_field
+        self.child_index = None
+        if child_field is not None:
+            if not isinstance(column_type.element, RowType):
+                raise ValueError("Expected ARRAY<ROW> field for {!r}, got {}".format(field, column_type))
+            element = child_field.type
+            self.child_index = column_type.element.get_field_index(child_field.name)
+        else:
+            element = column_type.element
         if not isinstance(element, AtomicType) or element.type.upper() in ('BLOB', 'VARIANT'):
             raise ValueError("Unsupported ARRAY element type {} for {!r}".format(element, field))
         self.column_type = column_type
+        self.value_type = element
         element_type = PyarrowFieldParser.from_paimon_type(element)
         self.key = _array_element_key
         if pyarrow.types.is_floating(element_type):
@@ -938,6 +952,14 @@ class ArrayLiterals(list):
         return isinstance(value, (bool, str, bytes, date)) and pyarrow.scalar(value).type == t
 
 
+def _extract_row_child_value(elem, child_name: str, child_index: int):
+    if isinstance(elem, dict):
+        return elem.get(child_name)
+    if hasattr(elem, 'get_field'):
+        return elem.get_field(child_index)
+    return elem[child_index]
+
+
 class ArrayContains(Tester):
     name = 'arrayContains'
 
@@ -948,10 +970,24 @@ class ArrayContains(Tester):
             raise ValueError("Expected an ARRAY value for membership filtering")
         if isinstance(literals, ArrayLiterals):
             key, keys = literals.key, literals.keys
+            child_field = literals.child_field
+            child_index = literals.child_index
         else:
             key = _array_element_key
             keys = frozenset(map(key, literals))
-        values = (key(v) for v in val if v is not None)
+            child_field = None
+            child_index = None
+        if child_field is not None:
+            child_name = child_field.name
+            values = (
+                key(child_val)
+                for elem in val
+                if elem is not None
+                for child_val in (_extract_row_child_value(elem, child_name, child_index),)
+                if child_val is not None
+            )
+        else:
+            values = (key(v) for v in val if v is not None)
         return self.matches(values, keys)
 
     def matches(self, values, keys):

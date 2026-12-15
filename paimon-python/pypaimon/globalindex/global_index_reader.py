@@ -146,6 +146,21 @@ class GlobalIndexReader(ABC):
     ) -> 'Future[Optional[GlobalIndexResult]]':
         return _completed_future(None)
 
+    def visit_array_contains(
+        self, field_ref: FieldRef, literal: object, child_field: Optional[object] = None
+    ) -> 'Future[Optional[GlobalIndexResult]]':
+        return _completed_future(None)
+
+    def visit_arrays_overlap(
+        self, field_ref: FieldRef, literals: List[object], child_field: Optional[object] = None
+    ) -> 'Future[Optional[GlobalIndexResult]]':
+        return _completed_future(None)
+
+    def visit_array_contains_all(
+        self, field_ref: FieldRef, literals: List[object], child_field: Optional[object] = None
+    ) -> 'Future[Optional[GlobalIndexResult]]':
+        return _completed_future(None)
+
     @abstractmethod
     def close(self) -> None:
         pass

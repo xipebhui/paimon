@@ -27,8 +27,8 @@ from pypaimon.globalindex.global_index_reader import GlobalIndexReader, FieldRef
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.global_index_evaluation import GlobalIndexEvaluation
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
-from pypaimon.common.predicate import Predicate
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.common.predicate import ARRAY_METHODS, ArrayLiterals, Predicate
+from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 
 
 class GlobalIndexEvaluator:
@@ -78,10 +78,16 @@ class GlobalIndexEvaluator:
             f.set_result(None)
             return f
 
-        if not self._decimal_literals_supported(field, predicate):
+        child_field = (
+            predicate.literals.child_field
+            if isinstance(predicate.literals, ArrayLiterals)
+            else None
+        )
+        if not self._decimal_literals_supported(field, predicate, child_field):
             return _completed_future(None)
 
         field_id = field.id
+        coverage_key = (field_id, child_field.id) if child_field is not None else field_id
         readers = self._index_readers_cache.get(field_id)
         if readers is None:
             readers = self._readers_function(field)
@@ -92,7 +98,7 @@ class GlobalIndexEvaluator:
         reader_futures = []
         for reader in readers:
             reader_futures.append(
-                self._visit_function(reader, predicate, field_ref)
+                self._visit_function(reader, predicate, field_ref, child_field)
             )
 
         all_done = Future()
@@ -110,7 +116,7 @@ class GlobalIndexEvaluator:
                     try:
                         all_done.set_result(
                             self._combine_reader_results(
-                                reader_futures, field_id)
+                                reader_futures, coverage_key)
                         )
                     except Exception as e:
                         all_done.set_exception(e)
@@ -121,14 +127,23 @@ class GlobalIndexEvaluator:
         return all_done
 
     @staticmethod
-    def _decimal_literals_supported(field: DataField, predicate: Predicate) -> bool:
-        if not (isinstance(field.type, AtomicType)
-                and field.type.type.upper().startswith(('DECIMAL', 'NUMERIC'))):
+    def _decimal_literals_supported(
+        field: DataField,
+        predicate: Predicate,
+        child_field: Optional[DataField] = None,
+    ) -> bool:
+        target_type = field.type
+        if child_field is not None:
+            target_type = child_field.type
+        elif predicate.method in ARRAY_METHODS and isinstance(field.type, ArrayType):
+            target_type = field.type.element
+        if not (isinstance(target_type, AtomicType)
+                and target_type.type.upper().startswith(('DECIMAL', 'NUMERIC'))):
             return True
         # Like Native, decline a physical index lookup if conversion would
         # round a comparison literal. The original predicate must then filter
         # the data; a rounded bitmap lookup can silently discard matching rows.
-        serializer = create_serializer(field.type)
+        serializer = create_serializer(target_type)
         compare = serializer.create_comparator()
         try:
             return all(literal is None or compare(
@@ -138,7 +153,7 @@ class GlobalIndexEvaluator:
             return False
 
     def _combine_reader_results(
-        self, reader_futures: List[Future], field_id: int,
+        self, reader_futures: List[Future], coverage_key,
     ) -> Optional[GlobalIndexEvaluation]:
         compound_result: Optional[GlobalIndexResult] = None
         for f in reader_futures:
@@ -157,7 +172,7 @@ class GlobalIndexEvaluator:
                 break
         if compound_result is None:
             return None
-        return GlobalIndexEvaluation(compound_result, frozenset([field_id]))
+        return GlobalIndexEvaluation(compound_result, frozenset([coverage_key]))
 
     def _visit_compound_async(self, predicate: Predicate) -> Future:
         children = self._flatten_children(predicate.method, predicate.literals)
@@ -239,7 +254,8 @@ class GlobalIndexEvaluator:
         self,
         reader: GlobalIndexReader,
         predicate: Predicate,
-        field_ref: FieldRef
+        field_ref: FieldRef,
+        child_field: Optional[DataField] = None,
     ) -> 'Future[Optional[GlobalIndexResult]]':
         method = predicate.method
         literals = predicate.literals
@@ -276,6 +292,12 @@ class GlobalIndexEvaluator:
             return reader.visit_between(field_ref, literals[0], literals[1])
         elif method == 'notBetween':
             return reader.visit_not_between(field_ref, literals[0], literals[1])
+        elif method == 'arrayContains':
+            return reader.visit_array_contains(field_ref, literals[0], child_field=child_field)
+        elif method == 'arraysOverlap':
+            return reader.visit_arrays_overlap(field_ref, literals, child_field=child_field)
+        elif method == 'arrayContainsAll':
+            return reader.visit_array_contains_all(field_ref, literals, child_field=child_field)
 
         from pypaimon.globalindex.global_index_reader import _completed_future
         return _completed_future(None)

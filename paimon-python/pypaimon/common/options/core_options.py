@@ -1172,6 +1172,42 @@ class CoreOptions:
         )
     )
 
+    MULTIVALUE_INDEX_DICTIONARY_BLOCK_SIZE: ConfigOption[MemorySize] = (
+        ConfigOptions.key("multivalue-index.dictionary-block-size")
+        .memory_type()
+        .default_value(MemorySize.of_kibi_bytes(16))
+        .with_description(
+            "The target dictionary block size for multivalue global indexes."
+        )
+    )
+
+    MULTIVALUE_INDEX_COMPRESSION: ConfigOption[str] = (
+        ConfigOptions.key("multivalue-index.compression")
+        .string_type()
+        .default_value("none")
+        .with_description(
+            "Compression algorithm for multivalue global index dictionary blocks."
+        )
+    )
+
+    MULTIVALUE_INDEX_COMPRESSION_LEVEL: ConfigOption[int] = (
+        ConfigOptions.key("multivalue-index.compression-level")
+        .int_type()
+        .default_value(1)
+        .with_description(
+            "Compression level for multivalue global index dictionary block compression."
+        )
+    )
+
+    MULTIVALUE_INDEX_FIELDS: ConfigOption[str] = (
+        ConfigOptions.key("multivalue-index.fields")
+        .string_type()
+        .default_value("")
+        .with_description(
+            "Direct ROW fields to index; required for ARRAY<ROW> multivalue indexes."
+        )
+    )
+
     LOCAL_CACHE_ENABLED: ConfigOption[bool] = (
         ConfigOptions.key("local-cache.enabled")
         .boolean_type()
@@ -2077,6 +2113,20 @@ class CoreOptions:
 
     def bitmap_index_compression_level(self) -> int:
         return self.options.get(CoreOptions.BITMAP_INDEX_COMPRESSION_LEVEL)
+
+    def multivalue_index_dictionary_block_size(self) -> int:
+        return self.options.get(
+            CoreOptions.MULTIVALUE_INDEX_DICTIONARY_BLOCK_SIZE
+        ).get_bytes()
+
+    def multivalue_index_compression(self) -> str:
+        return self.options.get(CoreOptions.MULTIVALUE_INDEX_COMPRESSION)
+
+    def multivalue_index_compression_level(self) -> int:
+        return self.options.get(CoreOptions.MULTIVALUE_INDEX_COMPRESSION_LEVEL)
+
+    def multivalue_index_fields(self) -> str:
+        return self.options.get(CoreOptions.MULTIVALUE_INDEX_FIELDS)
 
     def local_cache_enabled(self) -> bool:
         return self.options.get(CoreOptions.LOCAL_CACHE_ENABLED)

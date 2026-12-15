@@ -261,6 +261,13 @@ class TimestampSerializer(KeySerializer):
         nano_of_millisecond = 0
         if self._precision > 3 and len(data) > 8:
             nano_of_millisecond, _ = _read_var_len_int(data, 8)
+        if nano_of_millisecond % 1000 != 0:
+            import pyarrow as pa
+            tz = "UTC" if self._local_time_zone else None
+            return pa.scalar(
+                millis * 1_000_000 + nano_of_millisecond,
+                type=pa.timestamp("ns", tz=tz),
+            )
         total_micros = millis * 1000 + nano_of_millisecond // 1000
         return (
             datetime.datetime(1970, 1, 1)
@@ -273,6 +280,27 @@ class TimestampSerializer(KeySerializer):
                 _timestamp_to_millis_nanos(a, self._precision, self._local_time_zone),
                 _timestamp_to_millis_nanos(b, self._precision, self._local_time_zone),
             )
+        return compare
+
+
+class BinarySerializer(KeySerializer):
+    """Serializer for binary keys in unsigned byte order."""
+
+    def serialize(self, key: object) -> bytes:
+        if isinstance(key, bytes):
+            return key
+        if isinstance(key, bytearray):
+            return bytes(key)
+        if isinstance(key, memoryview):
+            return key.tobytes()
+        raise TypeError("Expected bytes for binary key, got %s" % type(key).__name__)
+
+    def deserialize(self, data: bytes) -> object:
+        return bytes(data)
+
+    def create_comparator(self) -> Callable[[object, object], int]:
+        def compare(a: object, b: object) -> int:
+            return _cmp(self.serialize(a), self.serialize(b))
         return compare
 
 
@@ -367,6 +395,14 @@ def _timestamp_to_millis_nanos(
 ) -> Tuple[int, int]:
     if hasattr(value, "get_millisecond") and hasattr(value, "get_nano_of_millisecond"):
         return int(value.get_millisecond()), int(value.get_nano_of_millisecond())
+    if hasattr(value, "type") and hasattr(value, "value") and hasattr(value, "is_valid"):
+        # Handle pyarrow.TimestampScalar without losing sub-microsecond precision.
+        unit = getattr(value.type, "unit", None)
+        unit_scale = {"s": 1_000_000_000, "ms": 1_000_000, "us": 1_000, "ns": 1}.get(unit)
+        if unit_scale is not None:
+            total_nanos = int(value.value) * unit_scale
+            millis, nano_of_milli = divmod(total_nanos, 1_000_000)
+            return millis, nano_of_milli
     if isinstance(value, datetime.datetime):
         # LTZ keys represent instants; ordinary TIMESTAMP keys retain wall time.
         # Naive LTZ values (including deserialized keys) already represent UTC.
@@ -379,7 +415,8 @@ def _timestamp_to_millis_nanos(
             + delta.microseconds
         )
         millis, micros_in_milli = divmod(total_micros, 1000)
-        return millis, micros_in_milli * 1000
+        nano_of_micro = int(getattr(value, "nanosecond", 0)) % 1000
+        return millis, micros_in_milli * 1000 + nano_of_micro
     if precision <= 3:
         return int(value), 0
     micros = int(value)
@@ -442,3 +479,14 @@ def create_serializer(data_type: DataType) -> KeySerializer:
         is_ltz = type_name.startswith('TIMESTAMP_LTZ') or 'WITH LOCAL TIME ZONE' in type_name
         return TimestampSerializer(_parse_precision(type_name, 6), local_time_zone=is_ltz)
     raise ValueError(f"DataType: {data_type} is not supported by global index now.")
+
+
+def create_multivalue_child_serializer(data_type: DataType) -> KeySerializer:
+    """Create a key serializer for multivalue index elements or ARRAY<ROW> child fields."""
+    if isinstance(data_type, AtomicType):
+        type_name = data_type.type.upper()
+        if (type_name in ('BINARY', 'VARBINARY', 'BYTES')
+                or type_name.startswith('BINARY(')
+                or type_name.startswith('VARBINARY(')):
+            return BinarySerializer()
+    return create_serializer(data_type)

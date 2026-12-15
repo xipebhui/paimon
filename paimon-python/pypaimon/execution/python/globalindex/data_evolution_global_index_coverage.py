@@ -21,9 +21,9 @@ from typing import Collection, Dict, List, Optional, Union
 
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
-from pypaimon.common.predicate import Predicate
-from pypaimon.read.push_down_utils import _get_all_fields
-from pypaimon.schema.data_types import DataField
+from pypaimon.common.predicate import ArrayLiterals, Predicate
+from pypaimon.globalindex.multivalue_index_file_meta import MultiValueIndexFileMeta
+from pypaimon.schema.data_types import ArrayType, DataField, RowType
 from pypaimon.utils.range import Range
 
 
@@ -40,19 +40,33 @@ class DataEvolutionGlobalIndexCoverage:
         self._table = table
         self._snapshot = snapshot
         self._partition_filter = partition_filter
-        self._coverage_by_field: Dict[int, List[Range]] = {}
+        self._coverage_by_field: Dict[object, List[Range]] = {}
+        fields = getattr(table, "fields", None) if table is not None else None
+        field_by_id = {f.id: f for f in fields} if fields else {}
         for index_file in index_files:
             meta = index_file.global_index_meta
             if meta is None:
                 continue
-            if getattr(index_file, 'index_type', None) == 'btree' and meta.extra_field_ids:
+            index_type = getattr(index_file, 'index_type', None)
+            if index_type == 'btree' and meta.extra_field_ids:
                 continue
             row_range = Range(meta.row_range_start, meta.row_range_end)
+            field = field_by_id.get(meta.index_field_id)
+            if (index_type == 'multivalue'
+                    and field is not None
+                    and isinstance(field.type, ArrayType)
+                    and isinstance(field.type.element, RowType)):
+                if meta.index_meta is None:
+                    continue
+                mv_meta = MultiValueIndexFileMeta.deserialize(meta.index_meta)
+                for child_id in mv_meta.indexed_child_field_ids:
+                    self._add_coverage((meta.index_field_id, child_id), row_range)
+                continue
             self._add_coverage(meta.index_field_id, row_range)
 
     def unindexed_ranges(
         self,
-        fields_or_field_id: Union[List[DataField], Collection[int], int],
+        fields_or_field_id: Union[List[DataField], Collection[object], int],
         predicate: Optional[Predicate] = None,
         search_mode: Optional[GlobalIndexSearchMode] = None,
     ) -> List[Range]:
@@ -61,12 +75,7 @@ class DataEvolutionGlobalIndexCoverage:
         elif _is_field_id_collection(fields_or_field_id):
             field_ids = set(fields_or_field_id)
         else:
-            field_by_name = {f.name: f for f in fields_or_field_id}
-            field_ids = set()
-            for name in _get_all_fields(predicate):
-                field = field_by_name.get(name)
-                if field is not None:
-                    field_ids.add(field.id)
+            field_ids = _collect_coverage_keys(fields_or_field_id, predicate)
         return self._unindexed_ranges(field_ids, search_mode)
 
     def indexed_ranges(self, field_ids):
@@ -160,6 +169,15 @@ def _scalar_index_search_mode(table):
     return CoreOptions(Options.from_none()).scalar_index_search_mode()
 
 
+def _is_coverage_key(value) -> bool:
+    return isinstance(value, int) or (
+        isinstance(value, tuple)
+        and len(value) == 2
+        and isinstance(value[0], int)
+        and isinstance(value[1], int)
+    )
+
+
 def _is_field_id_collection(fields_or_field_id):
     if isinstance(fields_or_field_id, (str, bytes)):
         return False
@@ -167,4 +185,27 @@ def _is_field_id_collection(fields_or_field_id):
         iterator = iter(fields_or_field_id)
     except TypeError:
         return False
-    return all(isinstance(field_id, int) for field_id in iterator)
+    return all(_is_coverage_key(field_id) for field_id in iterator)
+
+
+def _collect_coverage_keys(fields: List[DataField], predicate: Optional[Predicate]):
+    if predicate is None:
+        return set()
+    field_by_name = {f.name: f for f in fields}
+    keys = set()
+    pending = [predicate]
+    while pending:
+        current = pending.pop()
+        if current.method in ('and', 'or'):
+            pending.extend(current.literals or [])
+            continue
+        if current.field is None:
+            continue
+        field = field_by_name.get(current.field)
+        if field is None:
+            continue
+        if isinstance(current.literals, ArrayLiterals) and current.literals.child_field is not None:
+            keys.add((field.id, current.literals.child_field.id))
+        else:
+            keys.add(field.id)
+    return keys

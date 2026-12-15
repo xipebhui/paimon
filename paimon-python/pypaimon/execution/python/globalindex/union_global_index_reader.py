@@ -139,6 +139,27 @@ class UnionGlobalIndexReader(GlobalIndexReader):
     def visit_not_between(self, field_ref: FieldRef, from_v, to_v) -> 'Future[Optional[GlobalIndexResult]]':
         return self._union_scalar_futures(lambda r: r.visit_not_between(field_ref, from_v, to_v))
 
+    def visit_array_contains(
+        self, field_ref: FieldRef, literal, child_field=None
+    ) -> 'Future[Optional[GlobalIndexResult]]':
+        return self._union_scalar_futures(
+            lambda r: r.visit_array_contains(field_ref, literal, child_field=child_field)
+        )
+
+    def visit_arrays_overlap(
+        self, field_ref: FieldRef, literals, child_field=None
+    ) -> 'Future[Optional[GlobalIndexResult]]':
+        return self._union_scalar_futures(
+            lambda r: r.visit_arrays_overlap(field_ref, literals, child_field=child_field)
+        )
+
+    def visit_array_contains_all(
+        self, field_ref: FieldRef, literals, child_field=None
+    ) -> 'Future[Optional[GlobalIndexResult]]':
+        return self._union_scalar_futures(
+            lambda r: r.visit_array_contains_all(field_ref, literals, child_field=child_field)
+        )
+
     def close(self) -> None:
         first_error: Optional[Exception] = None
         for reader in self._readers:

@@ -33,11 +33,11 @@ from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
 from pypaimon.read.push_down_utils import _get_all_fields
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import ArrayType, DataField, RowType
 from pypaimon.utils.range import Range
 
 
-_SUPPORTED_SCALAR_INDEX_TYPES = frozenset(('btree', 'bitmap'))
+_SUPPORTED_SCALAR_INDEX_TYPES = frozenset(('btree', 'bitmap', 'multivalue'))
 
 
 class CompositeIndexReadError(RuntimeError):
@@ -568,6 +568,22 @@ def _create_readers(
 
     readers = []
     for index_type, range_metas in index_type_metas.items():
+        if (index_type == 'multivalue'
+                and isinstance(field.type, ArrayType)
+                and isinstance(field.type.element, RowType)):
+            from pypaimon.execution.python.globalindex.multivalue.multivalue_index_reader import (
+                ArrayRowMultiValueIndexReader,
+            )
+            readers.append(
+                ArrayRowMultiValueIndexReader(
+                    field=field,
+                    file_io=file_io,
+                    index_path=index_path,
+                    range_metas=range_metas,
+                    executor=executor,
+                )
+            )
+            continue
         offset_readers = []
         for range_key, io_metas in range_metas.items():
             inner_readers = _create_inner_readers(
@@ -610,6 +626,22 @@ def _create_inner_readers(
             io_metas=io_metas,
             executor=executor,
             fallback_scan_max_size=core_options.bitmap_index_fallback_scan_max_size(),
+        )]
+
+    if index_type == 'multivalue':
+        from pypaimon.execution.python.globalindex.multivalue.multivalue_index_reader import (
+            MultiValueIndexReader,
+        )
+        if not isinstance(field.type, ArrayType):
+            raise ValueError(
+                "Multivalue index requires an ARRAY field, got %s" % field.type
+            )
+        return [MultiValueIndexReader(
+            element_type=field.type.element,
+            file_io=file_io,
+            index_path=index_path,
+            io_metas=io_metas,
+            executor=executor,
         )]
 
     raise ValueError(

@@ -25,7 +25,11 @@ from pypaimon.common.options.options import Options
 from pypaimon.common.options.vector_index_options import VectorIndexOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.globalindex.index_types import BTREE_IDENTIFIER, BITMAP_IDENTIFIER
+from pypaimon.globalindex.index_types import (
+    BITMAP_IDENTIFIER,
+    BTREE_IDENTIFIER,
+    MULTIVALUE_IDENTIFIER,
+)
 from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
 from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS, is_multi_vector_type
 from pypaimon.write.commit_message import CommitMessage
@@ -74,7 +78,7 @@ def create_global_index(
     return sum(len(message.index_adds) for message in messages)
 
 
-_SORTED_INDEX_IDENTIFIERS = (BTREE_IDENTIFIER, BITMAP_IDENTIFIER)
+_SORTED_INDEX_IDENTIFIERS = (BTREE_IDENTIFIER, BITMAP_IDENTIFIER, MULTIVALUE_IDENTIFIER)
 _GENERIC_INDEX_IDENTIFIERS = tuple(VINDEX_IDENTIFIERS) + (FULL_TEXT_IDENTIFIER,)
 
 
@@ -131,6 +135,8 @@ class GlobalIndexBuilder:
             self._centroid_sharding = layout == "centroid"
         else:
             self._options = CoreOptions(self._options).global_index_options(self._index_type, column)
+            if self._index_type == MULTIVALUE_IDENTIFIER:
+                self._options = self._apply_multivalue_user_overrides(self._options)
         self._core_options = CoreOptions(self._options)
         if not self._table.options.row_tracking_enabled():
             raise ValueError(
@@ -144,12 +150,39 @@ class GlobalIndexBuilder:
                     % (column, self._table.identifier)
                 )
         self._validate_unaware_bucket_table()
+        if self._index_type == MULTIVALUE_IDENTIFIER:
+            from pypaimon.execution.python.globalindex.multivalue.multivalue_index_utils import (
+                resolve_multivalue_spec,
+            )
+            resolve_multivalue_spec(self._table.field_dict[column], self._core_options)
         if self._index_type in _GENERIC_INDEX_IDENTIFIERS:
             self._validate_generic_index_table()
         self._multi_vector = (self._index_type in VINDEX_IDENTIFIERS
                               and is_multi_vector_type(self._table.field_dict[column].type))
         if self._user_options.get("extra_fields") is not None and not self._centroid_sharding:
             raise ValueError("extra_fields requires a centroid-sharded vector index.")
+
+    def _apply_multivalue_user_overrides(self, resolved: Options) -> Options:
+        if not self._user_options:
+            return resolved
+        values = dict(resolved.to_map())
+        prefix = MULTIVALUE_IDENTIFIER + "-index."
+        for key, value in self._user_options.items():
+            if value is None:
+                continue
+            if key in ("fields", "dictionary-block-size", "compression", "compression-level"):
+                qualified = prefix + key
+            elif key.startswith(prefix):
+                qualified = key
+            else:
+                continue
+            if key in ("fields", CoreOptions.MULTIVALUE_INDEX_FIELDS.key()) and isinstance(
+                value, (list, tuple)
+            ):
+                values[qualified] = ",".join(str(item) for item in value)
+            else:
+                values[qualified] = str(value)
+        return Options(values)
 
     def _resolve_vector_build_options(self, column):
         # Keep flat procedure overrides separate from the table's field JSON.

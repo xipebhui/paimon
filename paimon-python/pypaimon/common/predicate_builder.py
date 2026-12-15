@@ -19,7 +19,7 @@ from typing import Any, List, Optional
 
 from pypaimon.common.like_optimization import try_optimize_like
 from pypaimon.common.predicate import ARRAY_METHODS, ArrayLiterals, Predicate
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, RowType
 
 
 class PredicateBuilder:
@@ -38,15 +38,48 @@ class PredicateBuilder:
 
     def _build_predicate(self, method: str, field: str, literals: Optional[List[Any]] = None) -> Predicate:
         """Build a predicate with the given method, field, and literals."""
-        index = self._get_field_index(field)
         if method in ARRAY_METHODS:
-            literals = ArrayLiterals(field, self._field_types[index], literals)
+            return self._build_array_predicate(method, field, literals)
+        index = self._get_field_index(field)
         return Predicate(
             method=method,
             index=index,
             field=field,
             literals=literals
         )
+
+    def _build_array_predicate(self, method: str, field: str, literals: Optional[List[Any]]) -> Predicate:
+        if field in self.field_names:
+            index = self._get_field_index(field)
+            typed_literals = ArrayLiterals(field, self._field_types[index], literals)
+            return Predicate(method=method, index=index, field=field, literals=typed_literals)
+        if '.' in field:
+            parent_name, child_name = field.split('.', 1)
+            if parent_name in self.field_names:
+                index = self._get_field_index(parent_name)
+                column_type = self._field_types[index]
+                if not isinstance(column_type, ArrayType) or not isinstance(column_type.element, RowType):
+                    raise ValueError(
+                        "Expected ARRAY<ROW> for {!r}, got {}".format(parent_name, column_type)
+                    )
+                child_field = next(
+                    (f for f in column_type.element.fields if f.name == child_name),
+                    None,
+                )
+                if child_field is None:
+                    raise ValueError(
+                        "Unknown array child {!r} in {!r}".format(child_name, parent_name)
+                    )
+                typed_literals = ArrayLiterals(field, column_type, literals, child_field=child_field)
+                return Predicate(
+                    method=method,
+                    index=index,
+                    field=parent_name,
+                    literals=typed_literals,
+                )
+        # Preserve the standard missing-field error message.
+        self._get_field_index(field)
+        raise ValueError(f'The field {field} is not in field list {self.field_names}.')
 
     def equal(self, field: str, literal: Any) -> Predicate:
         """Create an equality predicate."""

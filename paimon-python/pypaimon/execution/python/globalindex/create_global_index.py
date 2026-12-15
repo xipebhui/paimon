@@ -33,6 +33,14 @@ from pypaimon.execution.python.globalindex.bitmap.bitmap_index_writer import (
     BITMAP_IDENTIFIER,
     BitmapIndexWriter,
 )
+from pypaimon.execution.python.globalindex.multivalue.multivalue_index_utils import (
+    encode_array_row_key,
+    resolve_multivalue_spec,
+)
+from pypaimon.execution.python.globalindex.multivalue.multivalue_index_writer import (
+    MultiValueIndexWriter,
+)
+from pypaimon.globalindex.index_types import MULTIVALUE_IDENTIFIER
 from pypaimon.execution.python.globalindex.build_plan import (
     filter_non_indexable_splits as _filter_non_indexable_splits,
     split_by_contiguous_unindexed_row_range as _split_by_contiguous_unindexed_row_range,
@@ -112,6 +120,10 @@ class PythonGlobalIndexBuilder:
         )
         index_path_factory = self._table.path_factory().global_index_path_factory()
 
+        if self._index_type == MULTIVALUE_IDENTIFIER:
+            return self._build_multivalue_index(
+                splits, unindexed_ranges, index_field, table_read, index_path_factory,
+                DataEvolutionIndexSourceMeta(snapshot.id).serialize() if snapshot else None)
         if self._index_type in _SORTED_INDEX_IDENTIFIERS:
             return self._build_sorted_index(
                 splits, unindexed_ranges, index_field, table_read, index_path_factory,
@@ -130,6 +142,79 @@ class PythonGlobalIndexBuilder:
         if snapshot_id is not None:
             return snapshot_manager.get_snapshot_by_id(snapshot_id)
         return snapshot_manager.get_latest_snapshot()
+
+    def _build_multivalue_index(
+        self, splits, unindexed_ranges, index_field, table_read, index_path_factory,
+        source_meta=None,
+    ) -> List[CommitMessage]:
+        key_serializer, selected_fields, indexed_child_ids = resolve_multivalue_spec(
+            index_field, self._core_options
+        )
+        configured_records_per_range = self._core_options.sorted_index_records_per_range()
+        if configured_records_per_range <= 0:
+            raise ValueError("sorted-index.records-per-file must be positive.")
+        records_per_range = int(
+            configured_records_per_range * _SORTED_INDEX_RECORDS_PER_FILE_FLOATING
+        )
+        dictionary_block_size = self._core_options.multivalue_index_dictionary_block_size()
+        compression = self._core_options.multivalue_index_compression()
+
+        messages = []
+        for split, row_range in _split_by_contiguous_unindexed_row_range(
+            splits, unindexed_ranges
+        ):
+            table = table_read.to_arrow([split])
+            if table is None or table.num_rows == 0:
+                continue
+            key_groups, source_row_count = _extract_multivalue_key_groups(
+                table,
+                index_field,
+                SpecialFields.ROW_ID.name,
+                key_serializer,
+                selected_fields,
+                row_range,
+            )
+            if source_row_count == 0:
+                continue
+
+            index_adds = []
+            chunks = _chunk_multivalue_groups(key_groups, records_per_range)
+            for chunk in chunks:
+                index_path = index_path_factory.new_root_path()
+                writer = MultiValueIndexWriter(
+                    self._table.file_io,
+                    index_path,
+                    key_serializer,
+                    dictionary_block_size=dictionary_block_size,
+                    compression=compression,
+                    indexed_child_field_ids=indexed_child_ids,
+                )
+                for key, rel_row_ids in chunk:
+                    for rel_row_id in rel_row_ids:
+                        writer.write(key, rel_row_id)
+                result_entries = writer.finish(source_row_count)
+                index_adds.extend(
+                    _to_index_manifest_entries(
+                        self._table,
+                        split.partition,
+                        row_range,
+                        index_field.id,
+                        self._index_type,
+                        result_entries,
+                        index_path,
+                        source_meta=source_meta,
+                    )
+                )
+            if index_adds:
+                messages.append(
+                    CommitMessage(
+                        partition=tuple(split.partition.values),
+                        bucket=0,
+                        new_files=[],
+                        index_adds=index_adds,
+                    )
+                )
+        return messages
 
     def _build_sorted_index(
         self, splits, unindexed_ranges, index_field, table_read, index_path_factory,
@@ -405,6 +490,170 @@ class PythonGlobalIndexBuilder:
                 self._options.to_map(),
             )
         raise ValueError("Unsupported generic global index type: %s" % self._index_type)
+
+
+def _extract_multivalue_key_groups(
+    table: pa.Table,
+    index_field,
+    row_id_column: str,
+    key_serializer,
+    selected_fields,
+    row_range: Range,
+):
+    """Extract sorted (key, set_of_relative_row_ids) groups and source row count."""
+    from pypaimon.execution.python.globalindex.key_serializer import (
+        create_multivalue_child_serializer,
+    )
+
+    row_ids = table.column(row_id_column).to_pylist()
+    array_column = table.column(index_field.name)
+    source_row_count = 0
+    postings_by_serialized = {}
+    sample_key_by_serialized = {}
+
+    if selected_fields is None:
+        element_arrow_type = (
+            array_column.type.value_type
+            if pa.types.is_list(array_column.type)
+            or pa.types.is_large_list(array_column.type)
+            or pa.types.is_fixed_size_list(array_column.type)
+            else None
+        )
+        preserve_ts = element_arrow_type is not None and pa.types.is_timestamp(element_arrow_type)
+        if preserve_ts:
+            raw_rows = list(array_column)
+        else:
+            raw_rows = array_column.to_pylist()
+
+        for raw_array, row_id in zip(raw_rows, row_ids):
+            if row_id is None:
+                raise ValueError("Cannot build global index because _ROW_ID is null.")
+            row_id = int(row_id)
+            if not row_range.contains(row_id):
+                continue
+            source_row_count += 1
+            if raw_array is None:
+                continue
+            rel_row_id = row_id - row_range.from_
+            if preserve_ts:
+                if not raw_array.is_valid:
+                    continue
+                elements = (v for v in raw_array.values if v.is_valid)
+            else:
+                elements = (v for v in raw_array if v is not None)
+            for element in elements:
+                serialized = key_serializer.serialize(element)
+                posting = postings_by_serialized.get(serialized)
+                if posting is None:
+                    posting = set()
+                    postings_by_serialized[serialized] = posting
+                    sample_key_by_serialized[serialized] = element
+                posting.add(rel_row_id)
+    else:
+        child_specs = [
+            (field.id, field.name, create_multivalue_child_serializer(field.type))
+            for field in selected_fields
+        ]
+        element_arrow_type = (
+            array_column.type.value_type
+            if pa.types.is_list(array_column.type)
+            or pa.types.is_large_list(array_column.type)
+            or pa.types.is_fixed_size_list(array_column.type)
+            else None
+        )
+        ts_child_names = set()
+        if element_arrow_type is not None and pa.types.is_struct(element_arrow_type):
+            for _, child_name, _ in child_specs:
+                idx = element_arrow_type.get_field_index(child_name)
+                if idx >= 0 and pa.types.is_timestamp(element_arrow_type.field(idx).type):
+                    ts_child_names.add(child_name)
+        preserve_ts = bool(ts_child_names)
+        raw_rows = list(array_column) if preserve_ts else array_column.to_pylist()
+
+        for raw_array, row_id in zip(raw_rows, row_ids):
+            if row_id is None:
+                raise ValueError("Cannot build global index because _ROW_ID is null.")
+            row_id = int(row_id)
+            if not row_range.contains(row_id):
+                continue
+            source_row_count += 1
+            if raw_array is None:
+                continue
+            rel_row_id = row_id - row_range.from_
+            if preserve_ts:
+                if not raw_array.is_valid:
+                    continue
+                for elem_scalar in raw_array.values:
+                    if not elem_scalar.is_valid:
+                        continue
+                    for child_id, child_name, child_serializer in child_specs:
+                        child_scalar = elem_scalar[child_name]
+                        if not child_scalar.is_valid:
+                            continue
+                        child_val = (
+                            child_scalar
+                            if child_name in ts_child_names
+                            else child_scalar.as_py()
+                        )
+                        if child_val is None:
+                            continue
+                        encoded = encode_array_row_key(child_id, child_serializer, child_val)
+                        posting = postings_by_serialized.get(encoded)
+                        if posting is None:
+                            posting = set()
+                            postings_by_serialized[encoded] = posting
+                            sample_key_by_serialized[encoded] = encoded
+                        posting.add(rel_row_id)
+            else:
+                for elem in raw_array:
+                    if elem is None:
+                        continue
+                    for child_id, child_name, child_serializer in child_specs:
+                        child_val = elem.get(child_name)
+                        if child_val is None:
+                            continue
+                        encoded = encode_array_row_key(child_id, child_serializer, child_val)
+                        posting = postings_by_serialized.get(encoded)
+                        if posting is None:
+                            posting = set()
+                            postings_by_serialized[encoded] = posting
+                            sample_key_by_serialized[encoded] = encoded
+                        posting.add(rel_row_id)
+
+    comparator = key_serializer.create_comparator()
+    ordered_keys = sorted(
+        postings_by_serialized.keys(),
+        key=cmp_to_key(
+            lambda left, right: comparator(
+                sample_key_by_serialized[left], sample_key_by_serialized[right]
+            )
+        ),
+    )
+    groups = [
+        (sample_key_by_serialized[serialized], sorted(postings_by_serialized[serialized]))
+        for serialized in ordered_keys
+    ]
+    return groups, source_row_count
+
+
+def _chunk_multivalue_groups(key_groups, records_per_range: int):
+    """Split distinct key groups into file chunks without splitting any key across files."""
+    if not key_groups:
+        return [[]]
+    chunks = []
+    current = []
+    current_count = 0
+    for key, rel_row_ids in key_groups:
+        group_size = len(rel_row_ids)
+        if current and current_count + group_size > records_per_range:
+            chunks.append(current)
+            current = []
+            current_count = 0
+        current.append((key, rel_row_ids))
+        current_count += group_size
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def _extract_sorted_rows(

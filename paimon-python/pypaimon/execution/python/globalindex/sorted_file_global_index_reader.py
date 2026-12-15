@@ -196,6 +196,51 @@ class SortedFileGlobalIndexReader(GlobalIndexReader):
             lambda: self._selector.select_in(literals),
             lambda reader: reader.visit_in(literals))
 
+    def visit_all_keys(self, field_ref: FieldRef, literals) -> 'Future[Optional[GlobalIndexResult]]':
+        unique_literals = []
+        seen = set()
+        for literal in literals:
+            if literal is None:
+                return _completed_future(GlobalIndexResult.create_empty())
+            serialized = self._key_serializer.serialize(literal)
+            if serialized not in seen:
+                seen.add(serialized)
+                unique_literals.append(literal)
+        if not unique_literals:
+            return _completed_future(None)
+        if len(unique_literals) == 1:
+            return self.visit_equal(field_ref, unique_literals[0])
+
+        key_futures = [self.visit_equal(field_ref, literal) for literal in unique_literals]
+        all_done: Future = Future()
+        remaining = [len(key_futures)]
+        lock = threading.Lock()
+
+        def on_done(_):
+            with lock:
+                remaining[0] -= 1
+                if remaining[0] == 0:
+                    try:
+                        result: Optional[GlobalIndexResult] = None
+                        for future in key_futures:
+                            current = future.result()
+                            if current is None:
+                                all_done.set_result(None)
+                                return
+                            if result is None:
+                                result = current
+                            else:
+                                result = result.and_(current)
+                            if result.is_empty():
+                                break
+                        all_done.set_result(result)
+                    except Exception as e:
+                        all_done.set_exception(e)
+
+        for future in key_futures:
+            future.add_done_callback(on_done)
+        return all_done
+
     def visit_not_in(self, field_ref: FieldRef, literals) -> 'Future[Optional[GlobalIndexResult]]':
         return self._visit_parallel(
             lambda: self._selector.select_not_in(literals),
